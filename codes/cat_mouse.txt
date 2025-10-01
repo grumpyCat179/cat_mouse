@@ -1,0 +1,1423 @@
+# Aggregated Python sources
+# Base: C:\Kishan\cat_mouse
+# Generated: 2025-10-01 11:24:47
+# Total files: 15
+--------------------------------------------------------------------------------
+
+
+====[ 1/15 | dump_py_to_text.py ]============================================================
+from pathlib import Path
+from datetime import datetime
+
+# --- Config ---
+BASE_DIR = Path(r"C:\Kishan\cat_mouse")
+OUT_FILE = BASE_DIR / "codes" / "cat_mouse.txt"
+
+# Set to True if you want to APPEND on every run (instead of recreating fresh)
+APPEND = False
+
+# Folders to ignore anywhere in the path
+IGNORE_DIRS = {
+    "__pycache__", ".git", ".hg", ".svn",
+    "venv", ".venv", "env", ".env",
+    ".mypy_cache", ".pytest_cache", "build", "dist"
+}
+
+def should_ignore(p: Path) -> bool:
+    """Return True if any part of the path is in IGNORE_DIRS."""
+    return any(part in IGNORE_DIRS for part in p.parts)
+
+def main():
+    # Ensure output directory exists
+    OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+    # Gather all .py files (recursively), excluding ignored dirs
+    py_files = []
+    for p in BASE_DIR.rglob("*.py"):
+        if p.is_file() and not should_ignore(p.relative_to(BASE_DIR)):
+            py_files.append(p)
+
+    # Sort deterministically by relative path
+    py_files.sort(key=lambda p: str(p.relative_to(BASE_DIR)).lower())
+
+    mode = "a" if APPEND else "w"
+    with OUT_FILE.open(mode, encoding="utf-8", errors="replace") as out:
+        if not APPEND:
+            out.write(
+                f"# Aggregated Python sources\n"
+                f"# Base: {BASE_DIR}\n"
+                f"# Generated: {datetime.now():%Y-%m-%d %H:%M:%S}\n"
+                f"# Total files: {len(py_files)}\n"
+                f"{'-'*80}\n"
+            )
+
+        for idx, f in enumerate(py_files, 1):
+            rel = f.relative_to(BASE_DIR)
+            header = (
+                f"\n\n====[ {idx}/{len(py_files)} | {rel} ]"
+                f"{'=' * max(1, 78 - len(str(rel)))}\n"
+            )
+            out.write(header)
+            try:
+                code = f.read_text(encoding="utf-8", errors="replace")
+            except Exception as e:
+                code = f"# [ERROR READING FILE: {e}]\n"
+            out.write(code)
+            out.write(f"\n====[ END {rel} ]{'=' * 60}\n")
+
+    print(f"Done. Wrote {len(py_files)} .py files into:\n{OUT_FILE}")
+
+if __name__ == "__main__":
+    main()
+
+====[ END dump_py_to_text.py ]============================================================
+
+
+====[ 2/15 | the_feint\agent\__init__.py ]===================================================
+# the_feint/agent/__init__.py
+from __future__ import annotations
+
+from .brains import TransformerBrain
+
+__all__ = ["TransformerBrain"]
+====[ END the_feint\agent\__init__.py ]============================================================
+
+
+====[ 3/15 | the_feint\agent\brains.py ]=====================================================
+# the_feint/agent/brains.py
+from __future__ import annotations
+from typing import Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from .. import config
+
+# --- Transformer Building Blocks ---
+
+class SelfAttentionBlock(nn.Module):
+    """A standard Self-Attention block with LayerNorm and a Feed-Forward Network."""
+    def __init__(self, embed_dim: int, num_heads: int = 4):
+        super().__init__()
+        self.attn = nn.MultiheadAttention(embed_dim, num_heads, batch_first=True)
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(embed_dim, embed_dim * 4),
+            nn.GELU(),
+            nn.Linear(embed_dim * 4, embed_dim),
+        )
+        self.norm2 = nn.LayerNorm(embed_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        attn_output, _ = self.attn(x, x, x, need_weights=False)
+        x = self.norm1(x + attn_output)
+        ffn_output = self.ffn(x)
+        x = self.norm2(x + ffn_output)
+        return x
+
+class CrossAttentionBlock(nn.Module):
+    """A standard Cross-Attention block to fuse a query with key/value context."""
+    def __init__(self, embed_dim: int, num_heads: int = 4):
+        super().__init__()
+        self.attn = nn.MultiheadAttention(embed_dim, num_heads, batch_first=True)
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(embed_dim, embed_dim * 4),
+            nn.GELU(),
+            nn.Linear(embed_dim * 4, embed_dim),
+        )
+        self.norm2 = nn.LayerNorm(embed_dim)
+
+    def forward(self, query: torch.Tensor, key_value: torch.Tensor) -> torch.Tensor:
+        attn_output, _ = self.attn(query, key_value, key_value, need_weights=False)
+        x = self.norm1(query + attn_output)
+        ffn_output = self.ffn(x)
+        x = self.norm2(x + ffn_output)
+        return x
+
+# --- The Main Transformer Brain ---
+
+class TransformerBrain(nn.Module):
+    """
+    A Transformer-based brain for the Runner and Hunter agents.
+
+    It processes 64 rays of environmental data, using self-attention to find
+    relationships between rays. It enriches this perception with its own internal
+    state (e.g., energy) via cross-attention, before deciding on an action.
+    """
+    def __init__(self, embed_dim: int = 64, mlp_hidden: int = 256):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.ray_feat_dim = config.RAY_FEATURE_COUNT
+        self.num_rays = config.RAY_COUNT
+        
+        # 1. Input Embedding
+        # Project raw ray features into the main embedding dimension
+        self.ray_embed_proj = nn.Linear(self.ray_feat_dim, self.embed_dim)
+        
+        # Project the single "rich" feature (energy) into the embedding dimension
+        self.rich_feat_dim = 1 # Just current energy
+        self.rich_embed_proj = nn.Linear(self.rich_feat_dim, self.embed_dim)
+
+        # Learnable positional encodings for the 64 ray directions
+        self.positional_encoding = nn.Parameter(torch.randn(1, self.num_rays, self.embed_dim))
+
+        # 2. Attention Blocks
+        # Cross-attention to inject agent's own state into its perception
+        self.cross_attention = CrossAttentionBlock(self.embed_dim)
+        # Self-attention to process the contextualized perceptions
+        self.self_attention = SelfAttentionBlock(self.embed_dim)
+
+        # 3. Output Heads (Actor-Critic)
+        # MLP trunk processes the final summary token
+        mlp_input_dim = self.embed_dim * 2 # Pooled ray summary + rich token
+        self.mlp_trunk = nn.Sequential(
+            nn.Linear(mlp_input_dim, mlp_hidden),
+            nn.GELU(),
+            nn.Linear(mlp_hidden, mlp_hidden),
+            nn.GELU()
+        )
+        self.actor_head = nn.Linear(mlp_hidden, config.NUM_ACTIONS)
+        self.critic_head = nn.Linear(mlp_hidden, 1)
+        
+        self.init_weights()
+
+    def init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+
+    def forward(self, obs_rays: torch.Tensor, obs_rich: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            obs_rays (Tensor): Batch of raycasting observations, shape (B, 64, 5).
+            obs_rich (Tensor): Batch of rich agent state, shape (B, 1).
+
+        Returns:
+            A tuple containing action logits (B, 9) and the state value (B, 1).
+        """
+        B = obs_rays.shape[0]
+
+        # Embed inputs
+        ray_tokens = self.ray_embed_proj(obs_rays)
+        rich_token = self.rich_embed_proj(obs_rich).unsqueeze(1) # Add sequence dimension
+
+        # Add positional information to rays
+        ray_tokens = ray_tokens + self.positional_encoding
+
+        # Process through attention
+        # 1. Fuse agent state with perception
+        contextual_ray_tokens = self.cross_attention(query=ray_tokens, key_value=rich_token)
+        # 2. Let perceptions "talk" to each other
+        processed_ray_tokens = self.self_attention(contextual_ray_tokens)
+
+        # Summarize the processed information
+        pooled_ray_summary = processed_ray_tokens.mean(dim=1)
+        
+        # Concatenate ray summary and the original rich token for the final decision
+        mlp_input = torch.cat([pooled_ray_summary, rich_token.squeeze(1)], dim=-1)
+
+        # Get action logits and state value
+        h = self.mlp_trunk(mlp_input)
+        logits = self.actor_head(h)
+        value = self.critic_head(h)
+
+        return logits, value
+====[ END the_feint\agent\brains.py ]============================================================
+
+
+====[ 4/15 | the_feint\config.py ]===========================================================
+# the_feint/config.py
+from __future__ import annotations
+import os
+import torch
+
+# ================================================================
+# Utility Functions for Environment Variable Parsing
+# ================================================================
+
+def _env_int(key: str, default: int) -> int:
+    """Parses an integer from an environment variable."""
+    try:
+        return int(os.getenv(key, str(default)))
+    except (ValueError, TypeError):
+        return int(default)
+
+def _env_float(key: str, default: float) -> float:
+    """Parses a float from an environment variable."""
+    try:
+        return float(os.getenv(key, str(default)))
+    except (ValueError, TypeError):
+        return float(default)
+
+# ================================================================
+# Device and Precision Settings
+# ================================================================
+TORCH_DEVICE: torch.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+TORCH_DTYPE: torch.dtype = torch.float32
+
+# ================================================================
+# World and Simulation Parameters
+# ================================================================
+GRID_WIDTH: int = _env_int("FEINT_GRID_W", 12)
+GRID_HEIGHT: int = _env_int("FEINT_GRID_H", 12)
+TICK_LIMIT: int = _env_int("FEINT_TICK_LIMIT", 50000)
+
+# ================================================================
+# Map Generation
+# ================================================================
+NUM_SOURCES: int = _env_int("FEINT_NUM_SOURCES", 5)
+RANDOM_WALLS: int = _env_int("FEINT_RAND_WALLS", 2)
+WALL_SEG_MIN: int = _env_int("FEINT_WALL_SEG_MIN", 1)
+WALL_SEG_MAX: int = _env_int("FEINT_WALL_SEG_MAX", 5)
+
+# ================================================================
+# Agent Parameters
+# ================================================================
+RAY_COUNT: int = 64
+RAY_FEATURE_COUNT: int = 5
+RAY_MAX_STEPS: int = 16
+NUM_ACTIONS: int = 9
+MAX_ENERGY: float = _env_float("FEINT_MAX_ENERGY", 100.0)
+METABOLISM_PER_TICK: float = _env_float("FEINT_METABOLISM", 0.1)
+
+# ================================================================
+# Rewards and Punishments
+# ================================================================
+REWARD_RUNNER_GETS_SOURCE: float = _env_float("FEINT_REW_RUNNER_SRC", 10.0)
+PENALTY_HUNTER_RUNNER_SCORES: float = _env_float("FEINT_PEN_HUNTER_FAIL", -5.0)
+REWARD_HUNTER_KILLS_RUNNER: float = _env_float("FEINT_REW_HUNTER_KILL", 10.0)
+PENALTY_RUNNER_IS_KILLED: float = _env_float("FEINT_PEN_RUNNER_DEATH", -10.0)
+PENALTY_METABOLIC_DEATH: float = _env_float("FEINT_PEN_METABOLIC_DEATH", -2.0)
+
+# ================================================================
+# PPO & Learning (--- NEW SECTION ---)
+# ================================================================
+PPO_UPDATE_TICKS: int = _env_int("FEINT_PPO_TICKS", 64)      # Train every N ticks.
+PPO_EPOCHS: int = _env_int("FEINT_PPO_EPOCHS", 3)            # Number of optimization epochs per update.
+PPO_LR: float = _env_float("FEINT_PPO_LR", 3e-4)             # Learning rate.
+PPO_GAMMA: float = _env_float("FEINT_PPO_GAMMA", 0.99)       # Discount factor for future rewards.
+PPO_LAMBDA: float = _env_float("FEINT_PPO_LAMBDA", 0.95)     # GAE parameter.
+PPO_CLIP: float = _env_float("FEINT_PPO_CLIP", 0.2)          # PPO clipping parameter.
+PPO_ENTROPY_BONUS: float = _env_float("FEINT_PPO_ENTROPY", 0.01) # Encourages exploration.
+PPO_VALUE_COEF: float = _env_float("FEINT_PPO_VCOEF", 0.5)   # Value function loss coefficient.
+
+# ================================================================
+# UI / Viewer Settings
+# ================================================================
+ENABLE_UI: bool = os.getenv("FEINT_UI", "true").lower() in {"1", "true", "yes"}
+CELL_SIZE: int = _env_int("FEINT_CELL_SIZE", 12)
+TARGET_FPS: int = _env_int("FEINT_TARGET_FPS", 60)
+
+# the_feint/config.py
+METABOLISM_FINAL: float = _env_float("FEINT_METABOLISM", 0.1)
+METABOLISM_START: float = _env_float("FEINT_METABOLISM_START", 0.01)
+METABOLISM_ANNEAL_TICKS: int = _env_int("FEINT_METABOLISM_ANNEAL", 100000)
+====[ END the_feint\config.py ]============================================================
+
+
+====[ 5/15 | the_feint\engine\__init__.py ]==================================================
+# the_feint/engine/__init__.py
+from __future__ import annotations
+
+from .grid import make_grid
+from .mapgen import add_random_walls, add_initial_sources, place_one_new_source
+from .agent_registry import AgentsRegistry
+from .raycasting import raycast
+from .tick import TickEngine
+
+__all__ = [
+    "make_grid",
+    "add_random_walls",
+    "add_initial_sources",
+    "place_one_new_source",
+    "AgentsRegistry",
+    "raycast",
+    "TickEngine",
+]
+====[ END the_feint\engine\__init__.py ]============================================================
+
+
+====[ 6/15 | the_feint\engine\agent_registry.py ]============================================
+# the_feint/engine/agent_registry.py (Corrected)
+from __future__ import annotations
+from typing import List, Optional
+import torch
+import torch.nn as nn
+from .. import config
+
+# Column layout for the agent data tensor (Struct-of-Arrays)
+COL_IS_ALIVE: int = 0
+COL_TEAM_ID: int = 1
+COL_X: int = 2
+COL_Y: int = 3
+COL_ENERGY: int = 4
+COL_SCORE: int = 5
+NUM_COLS: int = 6
+
+# Team Constants
+TEAM_RUNNER: float = 1.0
+TEAM_HUNTER: float = 2.0
+
+class AgentsRegistry:
+    def __init__(self, capacity: int):
+        self.capacity = capacity
+        self.device = config.TORCH_DEVICE
+        self.agent_data = torch.zeros(
+            (self.capacity, NUM_COLS),
+            dtype=config.TORCH_DTYPE,
+            device=self.device
+        )
+        self.brains: List[Optional[nn.Module]] = [None] * self.capacity
+
+    def clear(self) -> None:
+        self.agent_data.zero_()
+        self.brains = [None] * self.capacity
+
+    def spawn_agent(
+        self,
+        slot: int,
+        team_id: float,
+        x: int,
+        y: int,
+        brain: nn.Module,
+    ) -> None:
+        if not (0 <= slot < self.capacity):
+            raise ValueError(f"Invalid agent slot: {slot}")
+        d = self.agent_data
+        d[slot, COL_IS_ALIVE] = 1.0
+        d[slot, COL_TEAM_ID] = team_id
+        d[slot, COL_X] = float(x)
+        d[slot, COL_Y] = float(y)
+        d[slot, COL_ENERGY] = config.MAX_ENERGY
+        d[slot, COL_SCORE] = 0.0
+        self.brains[slot] = brain.to(self.device)
+
+    def kill_agents(self, slots: torch.Tensor) -> None:
+        if slots.numel() > 0:
+            self.agent_data[slots, COL_IS_ALIVE] = 0.0
+            self.agent_data[slots, COL_ENERGY] = 0.0
+
+    def get_alive_indices(self) -> torch.Tensor:
+        return (self.agent_data[:, COL_IS_ALIVE] > 0.5).nonzero(as_tuple=False).squeeze(-1)
+
+    def get_positions(self, indices: torch.Tensor) -> torch.Tensor:
+        """Returns a (N, 2) tensor of long xy-coordinates for the given indices."""
+        if indices.numel() == 0:
+            return torch.empty((0, 2), dtype=torch.long, device=self.device)
+        
+        # This is a more robust way to select the coordinates that avoids the bug.
+        # It ensures that if you ask for N agents, you get N pairs of coordinates back.
+        positions = self.agent_data[indices, :][:, [COL_X, COL_Y]]
+        
+        # Ensure the output is always a 2D tensor of shape (N, 2), even if N=1.
+        return positions.view(-1, 2).to(torch.long)
+====[ END the_feint\engine\agent_registry.py ]============================================================
+
+
+====[ 7/15 | the_feint\engine\grid.py ]======================================================
+# the_feint/engine/grid.py
+from __future__ import annotations
+import torch
+from .. import config
+
+# Grid Channel Constants
+CHANNEL_WALLS: int = 0
+CHANNEL_SOURCE: int = 1
+NUM_CHANNELS: int = 2
+
+def make_grid(device: torch.device | str | None = None) -> torch.Tensor:
+    """
+    Creates the main simulation grid tensor.
+
+    Channels:
+      0: is_wall (1.0 for wall, 0.0 for empty space)
+      1: is_source (1.0 for a source, 0.0 otherwise)
+    """
+    device = device or config.TORCH_DEVICE
+    H, W = config.GRID_HEIGHT, config.GRID_WIDTH
+    
+    grid = torch.zeros(
+        (NUM_CHANNELS, H, W),
+        dtype=config.TORCH_DTYPE,
+        device=device
+    )
+    
+    # Initialize boundary walls
+    grid[CHANNEL_WALLS, 0, :] = 1.0
+    grid[CHANNEL_WALLS, H - 1, :] = 1.0
+    grid[CHANNEL_WALLS, :, 0] = 1.0
+    grid[CHANNEL_WALLS, :, W - 1] = 1.0
+    
+    return grid
+
+def is_cell_vacant(grid: torch.Tensor, x: int, y: int) -> bool:
+    """Checks if a cell at (x, y) is not a wall."""
+    if not (0 <= x < config.GRID_WIDTH and 0 <= y < config.GRID_HEIGHT):
+        return False
+    return grid[CHANNEL_WALLS, y, x].item() == 0.0
+====[ END the_feint\engine\grid.py ]============================================================
+
+
+====[ 8/15 | the_feint\engine\mapgen.py ]====================================================
+# the_feint/engine/mapgen.py
+from __future__ import annotations
+import random
+import torch
+from .. import config
+from .grid import CHANNEL_WALLS, CHANNEL_SOURCE, is_cell_vacant
+
+@torch.no_grad()
+def add_random_walls(grid: torch.Tensor) -> None:
+    """
+    Carves 1-cell-thick random wall segments into the grid's wall channel.
+    This function is adapted from the source project to fit the new grid structure. [cite: 142, 144]
+    """
+    occ = grid[CHANNEL_WALLS]
+    H, W = occ.shape
+    n_segments = config.RANDOM_WALLS
+    seg_min, seg_max = config.WALL_SEG_MIN, config.WALL_SEG_MAX
+
+    # 8-connected step vectors (dx, dy)
+    dirs8 = torch.tensor(
+        [[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]],
+        dtype=torch.long,
+        device=occ.device
+    )
+
+    for _ in range(max(0, n_segments)):
+        # Start away from the boundary
+        x = random.randint(2, W - 3)
+        y = random.randint(2, H - 3)
+        
+        if not is_cell_vacant(grid, x, y):
+            continue
+
+        length = random.randint(seg_min, seg_max)
+        last_dir_idx = random.randrange(8)
+
+        for _ in range(length):
+            # Place wall if the cell is valid
+            if 0 <= x < W and 0 <= y < H:
+                occ[y, x] = 1.0
+
+            # Meander by having a high chance to continue in the same direction [cite: 150]
+            if random.random() < 0.70:
+                dir_idx = last_dir_idx
+            else:
+                dir_idx = (last_dir_idx + random.choice([-1, 1])) % 8
+            last_dir_idx = dir_idx
+            
+            dx, dy = dirs8[dir_idx].tolist()
+
+            # Step and clamp inside the interior to avoid touching boundary walls
+            x = max(1, min(W - 2, x + dx))
+            y = max(1, min(H - 2, y + dy))
+
+@torch.no_grad()
+def place_one_new_source(grid: torch.Tensor) -> tuple[int, int] | None:
+    """
+    Finds a random vacant cell and places a SINGLE source on it.
+
+    This function is designed to be called during the simulation tick.
+    It does NOT clear existing sources. A cell is considered "vacant"
+    for a new source if it is not a wall and not already a source.
+
+    Returns:
+        The (x, y) coordinates of the new source, or None if no space is found.
+    """
+    # A cell is vacant if it is not a wall AND not already a source.
+    vacant_cells = ((grid[CHANNEL_WALLS] == 0) & (grid[CHANNEL_SOURCE] == 0)).nonzero(as_tuple=False)
+
+    if vacant_cells.numel() == 0:
+        return None
+
+    # Choose a random available cell from the list of valid locations
+    choice = random.randint(0, vacant_cells.size(0) - 1)
+    y, x = vacant_cells[choice].tolist()
+
+    grid[CHANNEL_SOURCE, y, x] = 1.0
+    return x, y
+
+@torch.no_grad()
+def add_initial_sources(grid: torch.Tensor) -> int:
+    """
+    Clears all existing sources and places `config.NUM_SOURCES` new ones.
+
+    This function is intended to be called once at the start of a simulation.
+    It ensures the map begins in a clean state with the correct number of sources.
+
+    Returns:
+        The total number of sources that were successfully placed. This can be
+        less than the requested number if the map runs out of vacant cells.
+    """
+    # Ensure a clean slate by removing any pre-existing sources
+    grid[CHANNEL_SOURCE].zero_()
+    
+    placed_count = 0
+    # Loop to place the configured number of sources
+    for _ in range(config.NUM_SOURCES):
+        if place_one_new_source(grid) is not None:
+            placed_count += 1
+            
+    return placed_count
+
+====[ END the_feint\engine\mapgen.py ]============================================================
+
+
+====[ 9/15 | the_feint\engine\raycasting.py ]================================================
+# the_feint/engine/raycasting.py
+from __future__ import annotations
+import torch
+import numpy as np
+import torch.nn.functional as F
+
+from .. import config
+from .grid import CHANNEL_WALLS, CHANNEL_SOURCE
+from .agent_registry import AgentsRegistry, COL_TEAM_ID, TEAM_RUNNER, TEAM_HUNTER
+
+
+def _generate_dirs() -> torch.Tensor:
+    """
+    Unit direction vectors for config.RAY_COUNT rays (cos, sin) around the circle.
+    Returned on CPU; moved to device at use-site.
+    """
+    angles = np.linspace(0, 2 * np.pi, config.RAY_COUNT, endpoint=False)
+    dx = np.cos(angles)
+    dy = np.sin(angles)
+    arr = np.stack([dx, dy], axis=1)  # (R, 2)
+    return torch.tensor(arr, dtype=config.TORCH_DTYPE)  # CPU tensor
+
+
+DIRS = _generate_dirs()  # (R, 2)
+
+
+@torch.no_grad()
+def raycast(registry: AgentsRegistry, grid: torch.Tensor) -> torch.Tensor:
+    """
+    Cast RAY_COUNT rays for each alive agent and return per-ray features:
+      - features[..., 0] = normalized first-hit distance in [0, 1]
+      - features[..., 1:5] = one-hot of first-hit type among {wall, source, runner, hunter}
+    Shape: (N_alive, RAY_COUNT, RAY_FEATURE_COUNT)
+    """
+    device = config.TORCH_DEVICE
+    H, W = config.GRID_HEIGHT, config.GRID_WIDTH
+    R = config.RAY_COUNT
+    R_MAX = config.RAY_MAX_STEPS
+
+    # --- alive agents (compute ONCE, reuse everywhere) ---
+    alive_indices = registry.get_alive_indices().to(device)              # (N,)
+    N = int(alive_indices.numel())
+    if N == 0:
+        return torch.empty((0, R, config.RAY_FEATURE_COUNT), device=device)
+
+    # Get integer grid positions for placement, and float copy for ray marching
+    pos_int = registry.get_positions(alive_indices).to(device).long()    # (N, 2)  (x, y) in grid indices
+    pos_xy = pos_int.to(dtype=config.TORCH_DTYPE)                         # (N, 2)  float for math
+
+    # --- precompute march coordinates ---
+    dirs = DIRS.to(device).view(1, R, 2)                                  # (1, R, 2)
+    steps = torch.arange(1, R_MAX + 1, device=device,
+                         dtype=config.TORCH_DTYPE).view(1, 1, R_MAX, 1)   # (1, 1, S, 1)
+
+    base_pos = pos_xy.view(N, 1, 1, 2)                                    # (N, 1, 1, 2)
+    coords = base_pos + dirs.view(1, R, 1, 2) * steps                     # (N, R, S, 2)
+    coords_l = coords.long()
+    x_coords = coords_l[..., 0].clamp_(0, W - 1)                          # (N, R, S)
+    y_coords = coords_l[..., 1].clamp_(0, H - 1)                          # (N, R, S)
+
+    # --- static hits (walls, sources) ---
+    # grid shape assumed (C, H, W)
+    hit_wall_mask = grid[CHANNEL_WALLS].to(device)[y_coords, x_coords] == 1.0  # (N, R, S) bool
+    hit_source_mask = grid[CHANNEL_SOURCE].to(device)[y_coords, x_coords] == 1.0  # (N, R, S) bool
+
+    # --- agent hits (place alive agents on an ID grid, then sample along rays) ---
+    agent_grid = torch.full((H, W), -1, dtype=torch.long, device=device)        # -1 = empty
+    agent_grid[pos_int[:, 1], pos_int[:, 0]] = alive_indices                    # bijective: same set both sides
+
+    hit_agent_id = agent_grid[y_coords, x_coords]                                # (N, R, S) long (or -1)
+    hit_agent_mask = hit_agent_id != -1
+
+    # Do not count self
+    self_ids = alive_indices.view(N, 1, 1).expand_as(hit_agent_id)              # (N, R, S)
+    hit_agent_mask &= (hit_agent_id != self_ids)
+
+    # Resolve hit team for agent hits
+    agent_teams = registry.agent_data[:, COL_TEAM_ID].to(device)                # (TotalAgents,)
+    hit_team = torch.zeros_like(hit_agent_id, dtype=config.TORCH_DTYPE)         # (N, R, S)
+    valid_hits = hit_agent_mask.nonzero(as_tuple=True)
+    if valid_hits[0].numel() > 0:
+        hit_ids = hit_agent_id[valid_hits]
+        hit_team[valid_hits] = agent_teams[hit_ids]
+
+    hit_runner_mask = hit_agent_mask & (hit_team == TEAM_RUNNER)
+    hit_hunter_mask = hit_agent_mask & (hit_team == TEAM_HUNTER)
+
+    # --- first-hit distance per ray for each category ---
+    big = float(R_MAX + 1)
+    step_idx = torch.arange(R_MAX, device=device) + 1.0                        # (S,)
+
+    def first_hit(mask: torch.Tensor) -> torch.Tensor:
+        # mask: (N, R, S) -> return min step index along S, else big
+        masked = torch.where(mask, step_idx, big)
+        return torch.min(masked, dim=-1).values                                # (N, R)
+
+    dist_wall   = first_hit(hit_wall_mask)
+    dist_source = first_hit(hit_source_mask)
+    dist_runner = first_hit(hit_runner_mask)
+    dist_hunter = first_hit(hit_hunter_mask)
+
+    # --- combine to overall first-hit ---
+    # stack order defines class indices {0:wall, 1:source, 2:runner, 3:hunter}
+    all_dists = torch.stack([dist_wall, dist_source, dist_runner, dist_hunter], dim=-1)  # (N, R, 4)
+    first_hit_dist, first_hit_type_idx = torch.min(all_dists, dim=-1)                    # (N, R)
+
+    # --- features tensor ---
+    feats = torch.zeros(N, R, config.RAY_FEATURE_COUNT, device=device, dtype=config.TORCH_DTYPE)
+
+    # distance normalized to [0,1]; if no hit, we clamp at R_MAX (==1.0 after normalization)
+    feats[..., 0] = first_hit_dist.clamp_max(R_MAX) / R_MAX
+
+    # one-hot type flags written only where a hit actually happened (< big)
+    hit_occurred = first_hit_dist < big                                           # (N, R)
+    type_onehot = F.one_hot(first_hit_type_idx, num_classes=4).to(feats.dtype)    # (N, R, 4)
+
+    # channels: 1:wall, 2:source, 3:runner, 4:hunter
+    if hit_occurred.any():
+        # expand mask to (N,R,4) and apply
+        m = hit_occurred.unsqueeze(-1).expand_as(type_onehot)                     # (N, R, 4)
+        feats[..., 1:5][m] = type_onehot[m]
+
+    return feats
+
+====[ END the_feint\engine\raycasting.py ]============================================================
+
+
+====[ 10/15 | the_feint\engine\tick.py ]======================================================
+# the_feint/engine/tick.py
+from __future__ import annotations
+from typing import Dict, Tuple
+import random
+import torch
+from .. import config
+from ..rl import PPORuntime
+from .grid import is_cell_vacant, CHANNEL_SOURCE, CHANNEL_WALLS
+from .mapgen import place_one_new_source
+from .agent_registry import AgentsRegistry, COL_IS_ALIVE, COL_X, COL_Y, COL_ENERGY, COL_SCORE, COL_TEAM_ID, TEAM_RUNNER, TEAM_HUNTER
+from .raycasting import raycast
+
+# 8 directions (dx, dy): N, NE, E, SE, S, SW, W, NW
+DIRS8 = torch.tensor([
+    [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1],
+], dtype=torch.long)
+
+class TickEngine:
+    def __init__(self, registry: AgentsRegistry, grid: torch.Tensor):
+        self.registry = registry
+        self.grid = grid
+        self.device = config.TORCH_DEVICE
+        self.dirs8_device = DIRS8.to(self.device)
+        self.tick_count = 0
+
+        self.runner_spawn_pos = (2, 2)
+        h, w = config.GRID_HEIGHT, config.GRID_WIDTH
+        self.hunter_spawn_pos = (w - 3, h - 3)
+
+        self.ppo_runtime = PPORuntime(registry)
+
+    def _respawn_agents_if_needed(self) -> torch.Tensor:
+        data = self.registry.agent_data
+        dead_mask = data[:, COL_IS_ALIVE] < 0.5
+        respawned_indices = dead_mask.nonzero(as_tuple=False).squeeze(-1)
+
+        for slot in respawned_indices:
+            team = data[slot, COL_TEAM_ID].item()
+            spawn_pos = self.runner_spawn_pos if team == TEAM_RUNNER else self.hunter_spawn_pos
+            x, y = spawn_pos[0] + random.randint(-1, 1), spawn_pos[1] + random.randint(-1, 1)
+
+            if is_cell_vacant(self.grid, x, y):
+                data[slot, COL_IS_ALIVE] = 1.0
+                data[slot, COL_ENERGY] = config.MAX_ENERGY
+                data[slot, COL_X], data[slot, COL_Y] = float(x), float(y)
+        return respawned_indices
+    
+    def run_tick(self) -> Dict[str, float]:
+        self.tick_count += 1
+        
+        rewards_for_ppo = {i: 0.0 for i in range(self.registry.capacity)}
+        dones = {i: False for i in range(self.registry.capacity)}
+
+        respawned = self._respawn_agents_if_needed()
+        for slot in respawned.tolist():
+            dones[slot] = True
+
+        alive_indices = self.registry.get_alive_indices()
+        if alive_indices.numel() == 0: return {}
+
+        obs_rays = raycast(self.registry, self.grid)
+        energy = self.registry.agent_data[alive_indices, COL_ENERGY]
+        obs_rich = (energy / config.MAX_ENERGY).unsqueeze(-1)
+
+        actions, log_probs, values = self._get_actions_from_brains(alive_indices, obs_rays, obs_rich)
+        
+        self._execute_moves(alive_indices, actions)
+        
+        source_collected = self._handle_source_collection(rewards_for_ppo)
+        kill_made = self._handle_hunter_kills(rewards_for_ppo)
+        metabolic_deaths = self._handle_metabolism(alive_indices, rewards_for_ppo)
+        
+        for slot in (kill_made + metabolic_deaths):
+            dones[slot] = True
+
+        for i, agent_slot in enumerate(alive_indices.tolist()):
+            self.ppo_runtime.record_step(
+                agent_slot=agent_slot,
+                obs_ray=obs_rays[i], obs_rich=obs_rich[i],
+                action=actions[i], log_prob=log_probs[i], value=values[i],
+                reward=rewards_for_ppo[agent_slot], done=dones[agent_slot]
+            )
+
+        return {"sources": float(source_collected), "kills": float(len(kill_made) > 0)}
+
+    def _get_actions_from_brains(self, alive_indices, obs_rays, obs_rich) -> Tuple[torch.Tensor, ...]:
+        actions = torch.zeros(alive_indices.numel(), dtype=torch.long, device=self.device)
+        log_probs = torch.zeros(alive_indices.numel(), device=self.device)
+        values = torch.zeros(alive_indices.numel(), device=self.device)
+
+        for i, agent_idx in enumerate(alive_indices.tolist()):
+            brain = self.registry.brains[agent_idx]
+            if brain is None: continue
+            
+            logits, value = brain(obs_rays[i].unsqueeze(0), obs_rich[i].unsqueeze(0))
+            dist = torch.distributions.Categorical(logits=logits)
+            action = dist.sample()
+            
+            actions[i] = action.item()
+            log_probs[i] = dist.log_prob(action)
+            values[i] = value.item()
+            
+        return actions, log_probs, values
+
+    def _execute_moves(self, alive_indices, actions):
+        is_move = actions < 8
+        move_indices = alive_indices[is_move]
+        if move_indices.numel() > 0:
+            current_pos = self.registry.get_positions(move_indices)
+            action_dirs = self.dirs8_device[actions[is_move]]
+            next_pos = current_pos + action_dirs
+            
+            h, w = config.GRID_HEIGHT, config.GRID_WIDTH
+            wall_hits = self.grid[CHANNEL_WALLS][next_pos[:,1].clamp(0,h-1), next_pos[:,0].clamp(0,w-1)] == 1.0
+            
+            valid_move = ~wall_hits
+            self.registry.agent_data[move_indices[valid_move], COL_X] = next_pos[valid_move, 0].float()
+            self.registry.agent_data[move_indices[valid_move], COL_Y] = next_pos[valid_move, 1].float()
+
+    def _handle_source_collection(self, rewards: Dict[int, float]) -> bool:
+        data = self.registry.agent_data
+        alive_mask = data[:, COL_IS_ALIVE] > 0.5
+        runner_mask = alive_mask & (data[:, COL_TEAM_ID] == TEAM_RUNNER)
+        runner_indices = runner_mask.nonzero(as_tuple=False).squeeze(-1)
+
+        if runner_indices.numel() == 0:
+            return False
+
+        runner_pos = self.registry.get_positions(runner_indices)
+        on_source_mask = self.grid[CHANNEL_SOURCE][runner_pos[:, 1], runner_pos[:, 0]] == 1.0
+
+        if on_source_mask.any():
+            # Identify the specific runner and their position on the source
+            scoring_runner_idx_in_mask = on_source_mask.nonzero(as_tuple=False)[0].item()
+            runner_slot = runner_indices[scoring_runner_idx_in_mask].item()
+            collected_source_pos = runner_pos[scoring_runner_idx_in_mask]
+
+            # Deactivate the specific source that was collected
+            self.grid[CHANNEL_SOURCE, collected_source_pos[1], collected_source_pos[0]] = 0.0
+
+            # Apply rewards and penalties
+            rewards[runner_slot] += config.REWARD_RUNNER_GETS_SOURCE
+            data[runner_slot, COL_SCORE] += config.REWARD_RUNNER_GETS_SOURCE
+            data[runner_slot, COL_ENERGY] = config.MAX_ENERGY
+            
+            hunter_indices = (alive_mask & (data[:, COL_TEAM_ID] == TEAM_HUNTER)).nonzero(as_tuple=False)
+            if hunter_indices.numel() > 0:
+                hunter_slot = hunter_indices.item()
+                rewards[hunter_slot] += config.PENALTY_HUNTER_RUNNER_SCORES
+                data[hunter_slot, COL_SCORE] += config.PENALTY_HUNTER_RUNNER_SCORES
+            
+            # Spawn a new source to replace the one collected
+            place_one_new_source(self.grid)
+            return True
+            
+        return False
+
+    def _handle_hunter_kills(self, rewards: Dict[int, float]) -> list:
+        data = self.registry.agent_data
+        hunter_mask = (data[:, COL_IS_ALIVE] > 0.5) & (data[:, COL_TEAM_ID] == TEAM_HUNTER)
+        runner_mask = (data[:, COL_IS_ALIVE] > 0.5) & (data[:, COL_TEAM_ID] == TEAM_RUNNER)
+        
+        if not (hunter_mask.any() and runner_mask.any()): 
+            return []
+
+        hunter_pos = data[hunter_mask, [COL_X, COL_Y]].long()
+        runner_pos = data[runner_mask, [COL_X, COL_Y]].long()
+        
+        if torch.equal(hunter_pos, runner_pos):
+            runner_slot = runner_mask.nonzero(as_tuple=False).item()
+            hunter_slot = hunter_mask.nonzero(as_tuple=False).item()
+
+            self.registry.kill_agents(torch.tensor([runner_slot], device=self.device))
+            
+            rewards[runner_slot] += config.PENALTY_RUNNER_IS_KILLED
+            rewards[hunter_slot] += config.REWARD_HUNTER_KILLS_RUNNER
+            
+            data[runner_slot, COL_SCORE] += config.PENALTY_RUNNER_IS_KILLED
+            data[hunter_slot, COL_SCORE] += config.REWARD_HUNTER_KILLS_RUNNER
+            
+            data[hunter_slot, COL_ENERGY] = config.MAX_ENERGY
+            return [runner_slot]
+            
+        return []
+
+    def _handle_metabolism(self, alive_indices: torch.Tensor, rewards: Dict[int, float]) -> list:
+        progress = min(1.0, self.tick_count / config.METABOLISM_ANNEAL_TICKS)
+        current_metabolism = (
+            config.METABOLISM_START +
+            (config.METABOLISM_FINAL - config.METABOLISM_START) * progress
+        )
+
+        data = self.registry.agent_data
+        data[alive_indices, COL_ENERGY] -= current_metabolism
+
+        newly_dead_mask = (data[alive_indices, COL_ENERGY] <= 0.0)
+        dead_slots = []
+        if newly_dead_mask.any():
+            dead_indices = alive_indices[newly_dead_mask]
+            self.registry.kill_agents(dead_indices)
+            
+            for slot in dead_indices.tolist():
+                rewards[slot] += config.PENALTY_METABOLIC_DEATH
+                data[slot, COL_SCORE] += config.PENALTY_METABOLIC_DEATH
+                dead_slots.append(slot)
+                
+        return dead_slots
+
+====[ END the_feint\engine\tick.py ]============================================================
+
+
+====[ 11/15 | the_feint\main.py ]=============================================================
+# the_feint/main.py
+from __future__ import annotations
+import time
+import torch
+from .engine import (
+    make_grid,
+    add_random_walls,
+    add_initial_sources,
+    AgentsRegistry,
+    TickEngine,
+)
+from .agent import TransformerBrain
+from .engine.agent_registry import TEAM_RUNNER, TEAM_HUNTER
+from . import config
+
+try:
+    from .ui import Viewer
+    PYGAME_AVAILABLE = True
+except ImportError:
+    PYGAME_AVAILABLE = False
+
+
+def run_headless(engine: TickEngine):
+    """Runs the simulation without a UI, printing progress to the console."""
+    print("\nStarting headless simulation...")
+    start_time = time.perf_counter()
+
+    for tick in range(config.TICK_LIMIT):
+        engine.run_tick()
+        if (tick + 1) % 500 == 0:
+            elapsed = time.perf_counter() - start_time
+            tps = (tick + 1) / elapsed
+            print(f"Tick: {tick + 1}/{config.TICK_LIMIT} | TPS: {tps:.2f}")
+
+    end_time = time.perf_counter()
+    print("\n--- Simulation Complete ---")
+    print(f"Total duration: {end_time - start_time:.2f} seconds")
+
+def run_viewer(grid: torch.Tensor, registry: AgentsRegistry, engine: TickEngine):
+    """Initializes and runs the Pygame viewer for visualization."""
+    print("\nStarting UI viewer...")
+    if not PYGAME_AVAILABLE:
+        print("Error: Pygame is not installed. Cannot run the viewer.")
+        print("Please install it with: pip install pygame")
+        return
+    viewer = Viewer(grid, registry, engine)
+    viewer.run()
+
+
+def main():
+    """
+    Initializes and runs the simulation.
+    This function sets up the world, agents, and brains, then starts
+    either the headless simulation or the graphical viewer based on config.
+    """
+    print("--- The Feint: AI Simulation ---")
+    print(f"Running on device: {config.TORCH_DEVICE}")
+    print(f"Active sources per map: {config.NUM_SOURCES}")
+
+    # 1. Initialize the World Environment
+    grid = make_grid()
+    add_random_walls(grid)
+    
+    # Place the initial set of sources and validate the outcome
+    placed_sources = add_initial_sources(grid)
+    if placed_sources == 0:
+        print("FATAL ERROR: Could not place any initial sources on the map. Exiting.")
+        return
+    if placed_sources < config.NUM_SOURCES:
+        print(
+            f"Warning: Map too crowded. "
+            f"Successfully placed only {placed_sources}/{config.NUM_SOURCES} sources."
+        )
+
+    # 2. Initialize Agent Registry and Brains
+    registry = AgentsRegistry(capacity=2)
+    runner_brain = TransformerBrain()
+    hunter_brain = TransformerBrain()
+
+    registry.spawn_agent(slot=0, team_id=TEAM_RUNNER, x=0, y=0, brain=runner_brain)
+    registry.spawn_agent(slot=1, team_id=TEAM_HUNTER, x=0, y=0, brain=hunter_brain)
+    
+    # Start with agents 'dead' so they spawn correctly on the first tick
+    registry.kill_agents(torch.tensor([0, 1], device=config.TORCH_DEVICE))
+
+    # 3. Initialize the Simulation Engine
+    engine = TickEngine(registry, grid)
+
+    # 4. Run the simulation based on configuration
+    if config.ENABLE_UI:
+        run_viewer(grid, registry, engine)
+    else:
+        run_headless(engine)
+
+
+if __name__ == "__main__":
+    main()
+
+====[ END the_feint\main.py ]============================================================
+
+
+====[ 12/15 | the_feint\rl\__init__.py ]======================================================
+
+
+# the_feint/rl/__init__.py
+from __future__ import annotations
+from .ppo_runtime import PPORuntime
+
+__all__ = ["PPORuntime"]
+====[ END the_feint\rl\__init__.py ]============================================================
+
+
+====[ 13/15 | the_feint\rl\ppo_runtime.py ]===================================================
+# the_feint/rl/ppo_runtime.py
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import Dict, List, Tuple
+import torch
+import torch.nn.functional as F
+from torch import nn, optim
+from .. import config
+from ..engine.agent_registry import AgentsRegistry
+
+@dataclass
+class ExperienceBuffer:
+    """Stores the experience for a single agent over a training window."""
+    obs_rays: List[torch.Tensor] = field(default_factory=list)
+    obs_rich: List[torch.Tensor] = field(default_factory=list)
+    actions: List[torch.Tensor] = field(default_factory=list)
+    log_probs: List[torch.Tensor] = field(default_factory=list)
+    values: List[torch.Tensor] = field(default_factory=list)
+    rewards: List[torch.Tensor] = field(default_factory=list)
+    dones: List[torch.Tensor] = field(default_factory=list)
+
+    def __len__(self):
+        return len(self.obs_rays)
+
+class PPORuntime:
+    """
+    Manages the PPO training process for each agent.
+    This class is called by the TickEngine to record experiences and trigger updates.
+    """
+    def __init__(self, registry: AgentsRegistry):
+        self.registry = registry
+        self.device = config.TORCH_DEVICE
+        
+        # Hyperparameters from config
+        self.T = int(getattr(config, "PPO_UPDATE_TICKS", 64))
+        self.epochs = int(getattr(config, "PPO_EPOCHS", 3))
+        self.lr = float(getattr(config, "PPO_LR", 3e-4))
+        self.clip = float(getattr(config, "PPO_CLIP", 0.2))
+        self.ent_coef = float(getattr(config, "PPO_ENTROPY_BONUS", 0.01))
+        self.vf_coef = float(getattr(config, "PPO_VALUE_COEF", 0.5))
+        self.gamma = float(getattr(config, "PPO_GAMMA", 0.99))
+        self.lam = float(getattr(config, "PPO_LAMBDA", 0.95))
+
+        self._buffers: Dict[int, ExperienceBuffer] = {}
+        self._optimizers: Dict[int, optim.Adam] = {}
+
+    def _get_buffer(self, agent_slot: int) -> ExperienceBuffer:
+        if agent_slot not in self._buffers:
+            self._buffers[agent_slot] = ExperienceBuffer()
+        return self._buffers[agent_slot]
+
+    def _get_optimizer(self, agent_slot: int) -> optim.Adam:
+        if agent_slot not in self._optimizers:
+            brain = self.registry.brains[agent_slot]
+            if brain is None: raise RuntimeError("Agent has no brain to optimize.")
+            self._optimizers[agent_slot] = optim.Adam(brain.parameters(), lr=self.lr)
+        return self._optimizers[agent_slot]
+
+    def record_step(self, agent_slot: int, obs_ray: torch.Tensor, obs_rich: torch.Tensor,
+                    action: torch.Tensor, log_prob: torch.Tensor, value: torch.Tensor,
+                    reward: float, done: bool):
+        """Records a single step of experience for one agent."""
+        buffer = self._get_buffer(agent_slot)
+        buffer.obs_rays.append(obs_ray.detach().cpu())
+        buffer.obs_rich.append(obs_rich.detach().cpu())
+        buffer.actions.append(action.detach().cpu())
+        buffer.log_probs.append(log_prob.detach().cpu())
+        buffer.values.append(value.detach().cpu())
+        buffer.rewards.append(torch.tensor(reward, dtype=torch.float32))
+        buffer.dones.append(torch.tensor(done, dtype=torch.bool))
+        
+        # If buffer is full, trigger training for this agent
+        if len(buffer) >= self.T:
+            self.train(agent_slot)
+
+    def _calculate_gae(self, rewards: torch.Tensor, values: torch.Tensor, dones: torch.Tensor) -> torch.Tensor:
+        """Calculates Generalized Advantage Estimation (GAE)."""
+        advantages = torch.zeros_like(rewards)
+        last_gae_lam = 0.0
+        for t in reversed(range(len(rewards))):
+            next_non_terminal = 1.0 - dones[t].float()
+            next_values = values[t + 1] if t < len(rewards) - 1 else values[t] # Bootstrap with last value
+            delta = rewards[t] + self.gamma * next_values * next_non_terminal - values[t]
+            advantages[t] = last_gae_lam = delta + self.gamma * self.lam * next_non_terminal * last_gae_lam
+        return advantages
+
+    def train(self, agent_slot: int):
+        """Performs a PPO update for a single agent."""
+        buffer = self._buffers.pop(agent_slot, None)
+        if buffer is None or len(buffer) == 0:
+            return
+
+        brain = self.registry.brains[agent_slot]
+        optimizer = self._get_optimizer(agent_slot)
+        if brain is None: return
+
+        # Collate and move data to the correct device
+        obs_rays = torch.stack(buffer.obs_rays).to(self.device)
+        obs_rich = torch.stack(buffer.obs_rich).to(self.device)
+        actions = torch.stack(buffer.actions).to(self.device)
+        old_log_probs = torch.stack(buffer.log_probs).to(self.device)
+        values = torch.stack(buffer.values).to(self.device).squeeze()
+        rewards = torch.stack(buffer.rewards).to(self.device)
+        dones = torch.stack(buffer.dones).to(self.device)
+
+        # Calculate advantages and returns
+        with torch.no_grad():
+            advantages = self._calculate_gae(rewards, values, dones)
+            returns = advantages + values
+            # Normalize advantages
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+        # Perform PPO updates
+        for _ in range(self.epochs):
+            logits, new_values = brain(obs_rays, obs_rich)
+            new_values = new_values.squeeze()
+            
+            dist = torch.distributions.Categorical(logits=logits)
+            new_log_probs = dist.log_prob(actions)
+            entropy = dist.entropy().mean()
+
+            # Policy loss (PPO-Clip)
+            ratio = torch.exp(new_log_probs - old_log_probs)
+            surr1 = ratio * advantages
+            surr2 = torch.clamp(ratio, 1.0 - self.clip, 1.0 + self.clip) * advantages
+            policy_loss = -torch.min(surr1, surr2).mean()
+
+            # Value loss
+            value_loss = F.mse_loss(new_values, returns)
+
+            # Total loss
+            loss = policy_loss - self.ent_coef * entropy + self.vf_coef * value_loss
+
+            optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(brain.parameters(), max_norm=0.5)
+            optimizer.step()
+====[ END the_feint\rl\ppo_runtime.py ]============================================================
+
+
+====[ 14/15 | the_feint\ui\__init__.py ]======================================================
+# the_feint/ui/__init__.py
+from __future__ import annotations
+from .viewer import Viewer
+
+__all__ = ["Viewer"]
+====[ END the_feint\ui\__init__.py ]============================================================
+
+
+====[ 15/15 | the_feint\ui\viewer.py ]========================================================
+# the_feint/ui/viewer.py
+from __future__ import annotations
+import os
+import pygame
+import torch
+import numpy as np
+from .. import config
+from ..engine.agent_registry import AgentsRegistry, COL_X, COL_Y, COL_TEAM_ID, COL_ENERGY, COL_SCORE, COL_IS_ALIVE, TEAM_RUNNER, TEAM_HUNTER
+from ..engine.tick import TickEngine
+from ..engine import grid as grid_engine
+# --- Constants & Configuration ---
+# ... (rest of the file is mostly the same)
+FONT_NAME = "consolas"
+COLORS = {
+    "bg": (20, 22, 28),
+    "grid_lines": (40, 42, 48),
+    "wall": (110, 110, 120),
+    "source": (155, 89, 182),
+    "runner": (46, 204, 113),
+    "hunter": (231, 76, 60),
+    "text": (230, 230, 230),
+    "text_dim": (180, 186, 194),
+    "hud_bg": (12, 14, 18),
+    "side_bg": (18, 20, 26),
+    "bar_bg": (38, 42, 48),
+    "pause_text": (241, 196, 15)
+}
+
+
+class Camera:
+    # ... (Camera class is unchanged)
+    def __init__(self, cell_size: int, world_w: int, world_h: int):
+        self.cell_size = float(cell_size)
+        self.zoom = 1.0
+        self.offset_x = 0.0
+        self.offset_y = 0.0
+        self.world_w = world_w
+        self.world_h = world_h
+    @property
+    def render_cell_size(self) -> int: return int(self.cell_size * self.zoom)
+    def pan(self, dx: float, dy: float): self.offset_x -= dx; self.offset_y -= dy
+    def zoom_at(self, factor: float, mouse_pos: tuple[int, int], world_rect: pygame.Rect):
+        world_x_before, world_y_before = self.screen_to_world(mouse_pos, world_rect)
+        self.zoom = max(0.25, min(8.0, self.zoom * factor))
+        world_x_after, world_y_after = self.screen_to_world(mouse_pos, world_rect)
+        self.offset_x += world_x_before - world_x_after
+        self.offset_y += world_y_before - world_y_after
+    def world_to_screen(self, x: float, y: float) -> tuple[int, int]:
+        screen_x = int((x - self.offset_x) * self.render_cell_size)
+        screen_y = int((y - self.offset_y) * self.render_cell_size)
+        return screen_x, screen_y
+    def screen_to_world(self, screen_pos: tuple[int, int], world_rect: pygame.Rect) -> tuple[float, float]:
+        px, py = screen_pos
+        world_x = (px - world_rect.x) / self.render_cell_size + self.offset_x
+        world_y = (py - world_rect.y) / self.render_cell_size + self.offset_y
+        return world_x, world_y
+
+
+class TextCache:
+    # ... (TextCache class is unchanged)
+    def __init__(self):
+        self.fonts = { 13: pygame.font.SysFont(FONT_NAME, 13), 16: pygame.font.SysFont(FONT_NAME, 16), 18: pygame.font.SysFont(FONT_NAME, 18) }
+        self.cache = {}
+    def render(self, text, size, color):
+        key = (text, size, color)
+        if key not in self.cache: self.cache[key] = self.fonts[size].render(text, True, color)
+        return self.cache[key]
+
+
+class Viewer:
+    def __init__(self, grid: torch.Tensor, registry: AgentsRegistry, engine: TickEngine):
+        # ... (__init__ is unchanged)
+        os.environ.setdefault("SDL_VIDEO_CENTERED", "1")
+        pygame.init()
+        pygame.display.set_caption("The Feint - Emergent Tactics Simulation")
+        self.grid = grid
+        self.registry = registry
+        self.engine = engine
+        self.paused = False
+        self.speed_multiplier = 1.0
+        self.selected_agent_slot = None
+        self.W, self.H = config.GRID_WIDTH, config.GRID_HEIGHT
+        self.W_pix, self.H_pix = 1280, 800
+        self.screen = pygame.display.set_mode((self.W_pix, self.H_pix), pygame.RESIZABLE)
+        self.clock = pygame.time.Clock()
+        self.text_cache = TextCache()
+        self.cam = Camera(config.CELL_SIZE, self.W, self.H)
+
+    def run(self):
+        # ... (run loop is unchanged)
+        running = True
+        frame_count = 0
+        while running:
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT: running = False
+                elif event.type == pygame.VIDEORESIZE:
+                    self.W_pix, self.H_pix = event.w, event.h
+                    self.screen = pygame.display.set_mode((self.W_pix, self.H_pix), pygame.RESIZABLE)
+                elif event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_SPACE: self.paused = not self.paused
+                    elif event.key == pygame.K_ESCAPE: running = False
+                    elif event.key in [pygame.K_EQUALS, pygame.K_PLUS]: self.speed_multiplier = min(16, self.speed_multiplier * 2)
+                    elif event.key == pygame.K_MINUS: self.speed_multiplier = max(0.25, self.speed_multiplier / 2)
+                elif event.type == pygame.MOUSEBUTTONDOWN:
+                    if self.world_rect.collidepoint(event.pos):
+                        if event.button == 1:
+                            wx, wy = self.cam.screen_to_world(event.pos, self.world_rect)
+                            self._select_agent_at(int(wx), int(wy))
+                        elif event.button == 4: self.cam.zoom_at(1.1, event.pos, self.world_rect)
+                        elif event.button == 5: self.cam.zoom_at(1/1.1, event.pos, self.world_rect)
+            keys = pygame.key.get_pressed()
+            pan_speed = 5.0 / self.cam.zoom
+            if keys[pygame.K_a] or keys[pygame.K_LEFT]: self.cam.pan(pan_speed, 0)
+            if keys[pygame.K_d] or keys[pygame.K_RIGHT]: self.cam.pan(-pan_speed, 0)
+            if keys[pygame.K_w] or keys[pygame.K_UP]: self.cam.pan(0, pan_speed)
+            if keys[pygame.K_s] or keys[pygame.K_DOWN]: self.cam.pan(0, -pan_speed)
+            num_ticks = 0
+            if not self.paused:
+                if self.speed_multiplier >= 1: num_ticks = int(self.speed_multiplier)
+                elif frame_count % int(1 / self.speed_multiplier) == 0: num_ticks = 1
+            for _ in range(num_ticks): self.engine.run_tick()
+            self.draw()
+            pygame.display.flip()
+            self.clock.tick(config.TARGET_FPS)
+            frame_count += 1
+        pygame.quit()
+
+    def _select_agent_at(self, world_x: int, world_y: int):
+        # ... (_select_agent_at is unchanged)
+        self.selected_agent_slot = None
+        alive_indices = self.registry.get_alive_indices()
+        if alive_indices.numel() == 0: return
+        positions = self.registry.get_positions(alive_indices)
+        match = (positions[:, 0] == world_x) & (positions[:, 1] == world_y)
+        if match.any():
+            self.selected_agent_slot = alive_indices[match.nonzero(as_tuple=False)[0]].item()
+
+    def draw(self):
+        # ... (draw is unchanged)
+        self.screen.fill(COLORS["bg"])
+        self._calculate_layout()
+        self._draw_world()
+        self._draw_hud()
+        self._draw_side_panel()
+
+    def _calculate_layout(self):
+        # ... (_calculate_layout is unchanged)
+        side_width = max(280, min(400, int(self.W_pix * 0.25)))
+        hud_height = 100 # Increased height for scores
+        margin = 8
+        self.world_rect = pygame.Rect(margin, margin, self.W_pix - side_width - 3 * margin, self.H_pix - hud_height - 2 * margin)
+        self.hud_rect = pygame.Rect(0, self.H_pix - hud_height, self.W_pix, hud_height)
+        self.side_rect = pygame.Rect(self.world_rect.right + margin, margin, side_width, self.world_rect.height)
+
+    def _draw_world(self):
+        # ... (_draw_world is unchanged)
+        world_surface = self.screen.subsurface(self.world_rect)
+        world_surface.fill(COLORS["bg"])
+        cs = self.cam.render_cell_size
+        if cs <= 0: return
+        x_start, y_start = self.cam.screen_to_world((0,0), pygame.Rect(0,0,0,0))
+        x_end, y_end = self.cam.screen_to_world((self.world_rect.width, self.world_rect.height), pygame.Rect(0,0,0,0))
+        grid_np = self.grid.cpu().numpy()
+        for y in range(max(0, int(y_start)), min(self.H, int(y_end) + 1)):
+            for x in range(max(0, int(x_start)), min(self.W, int(x_end) + 1)):
+                sx, sy = self.cam.world_to_screen(x, y)
+                rect = (sx, sy, cs, cs)
+                if grid_np[grid_engine.CHANNEL_WALLS, y, x] == 1.0: pygame.draw.rect(world_surface, COLORS["wall"], rect)
+                elif grid_np[grid_engine.CHANNEL_SOURCE, y, x] == 1.0: pygame.draw.rect(world_surface, COLORS["source"], rect)
+                elif cs > 4: pygame.draw.rect(world_surface, COLORS["grid_lines"], rect, 1)
+        agent_data = self.registry.agent_data.cpu()
+        for i in self.registry.get_alive_indices().cpu().tolist():
+            ax, ay = agent_data[i, COL_X].item(), agent_data[i, COL_Y].item()
+            sx, sy = self.cam.world_to_screen(ax, ay)
+            if self.world_rect.collidepoint(sx + self.world_rect.x, sy + self.world_rect.y):
+                color = COLORS["runner"] if agent_data[i, COL_TEAM_ID] == TEAM_RUNNER else COLORS["hunter"]
+                rect = pygame.Rect(sx, sy, cs, cs)
+                pygame.draw.rect(world_surface, color, rect)
+                if cs > 8:
+                    energy_ratio = agent_data[i, COL_ENERGY].item() / config.MAX_ENERGY
+                    bar_h = max(1, cs // 8)
+                    bar_y = sy - bar_h - 2
+                    pygame.draw.rect(world_surface, COLORS["bar_bg"], (sx, bar_y, cs, bar_h))
+                    pygame.draw.rect(world_surface, color, (sx, bar_y, cs * energy_ratio, bar_h))
+        if self.selected_agent_slot is not None:
+            data = agent_data[self.selected_agent_slot]
+            if data[COL_IS_ALIVE] > 0.5:
+                ax, ay = data[COL_X].item(), data[COL_Y].item()
+                sx, sy = self.cam.world_to_screen(ax, ay)
+                pygame.draw.rect(world_surface, COLORS["pause_text"], (sx, sy, cs, cs), 2)
+
+    def _draw_hud(self):
+        # --- MODIFIED: This function is updated to show scores ---
+        self.screen.fill(COLORS["hud_bg"], self.hud_rect)
+        y, x = self.hud_rect.y + 10, 15
+        
+        status = f"[PAUSED]" if self.paused else f"[{self.speed_multiplier}x SPEED]"
+        tick_surf = self.text_cache.render(f"Tick: {self.engine.tick_count} {status}", 16, COLORS["pause_text"] if self.paused else COLORS["text"])
+        self.screen.blit(tick_surf, (x, y))
+
+        agent_data = self.registry.agent_data.cpu()
+        runner_energy = "Dead"
+        hunter_energy = "Dead"
+        
+        # We know runner is slot 0 and hunter is slot 1
+        runner_score = f"{agent_data[0, COL_SCORE].item():.1f}"
+        hunter_score = f"{agent_data[1, COL_SCORE].item():.1f}"
+        
+        if agent_data[0, COL_IS_ALIVE] > 0.5: runner_energy = f"{agent_data[0, COL_ENERGY].item():.1f}"
+        if agent_data[1, COL_IS_ALIVE] > 0.5: hunter_energy = f"{agent_data[1, COL_ENERGY].item():.1f}"
+
+        runner_score_surf = self.text_cache.render(f"Runner Score: {runner_score}", 16, COLORS["runner"])
+        hunter_score_surf = self.text_cache.render(f"Hunter Score: {hunter_score}", 16, COLORS["hunter"])
+        self.screen.blit(runner_score_surf, (x, y + 25))
+        self.screen.blit(hunter_score_surf, (x, y + 45))
+        
+        runner_energy_surf = self.text_cache.render(f"Energy: {runner_energy}", 13, COLORS["text_dim"])
+        hunter_energy_surf = self.text_cache.render(f"Energy: {hunter_energy}", 13, COLORS["text_dim"])
+        self.screen.blit(runner_energy_surf, (x + 250, y + 28))
+        self.screen.blit(hunter_energy_surf, (x + 250, y + 48))
+    
+    def _draw_side_panel(self):
+        # ... (_draw_side_panel is unchanged)
+        self.screen.fill(COLORS["side_bg"], self.side_rect)
+        y, x = self.side_rect.y + 15, self.side_rect.x + 15
+        title = self.text_cache.render("Agent Inspector", 18, COLORS["text"])
+        self.screen.blit(title, (x, y)); y += 30
+        if self.selected_agent_slot is None:
+            info = self.text_cache.render("Click an agent to inspect.", 13, COLORS["text_dim"])
+            self.screen.blit(info, (x, y))
+            return
+        data = self.registry.agent_data[self.selected_agent_slot].cpu()
+        if data[COL_IS_ALIVE] < 0.5:
+            info = self.text_cache.render("Agent is dead.", 13, COLORS["hunter"])
+            self.screen.blit(info, (x, y))
+            return
+        team_name = "Runner" if data[COL_TEAM_ID] == TEAM_RUNNER else "Hunter"
+        team_color = COLORS["runner"] if team_name == "Runner" else COLORS["hunter"]
+        self.screen.blit(self.text_cache.render(f"Type: {team_name}", 16, team_color), (x, y)); y += 22
+        self.screen.blit(self.text_cache.render(f"Slot: {self.selected_agent_slot}", 13, COLORS["text_dim"]), (x, y)); y += 18
+        self.screen.blit(self.text_cache.render(f"Position: ({int(data[COL_X])}, {int(data[COL_Y])})", 13, COLORS["text_dim"]), (x, y)); y += 18
+        self.screen.blit(self.text_cache.render(f"Energy: {data[COL_ENERGY]:.2f} / {config.MAX_ENERGY}", 13, COLORS["text_dim"]), (x, y)); y += 18
+        self.screen.blit(self.text_cache.render(f"Score: {data[COL_SCORE]:.2f}", 13, COLORS["text_dim"]), (x, y)); y += 30
+        brain = self.registry.brains[self.selected_agent_slot]
+        if brain:
+            params = sum(p.numel() for p in brain.parameters() if p.requires_grad)
+            self.screen.blit(self.text_cache.render("Brain: Transformer", 13, COLORS["text_dim"]), (x, y)); y += 18
+            self.screen.blit(self.text_cache.render(f"  - Embed Dim: {brain.embed_dim}", 13, COLORS["text_dim"]), (x, y)); y += 18
+            self.screen.blit(self.text_cache.render(f"  - Parameters: {params:,}", 13, COLORS["text_dim"]), (x, y)); y += 18
+====[ END the_feint\ui\viewer.py ]============================================================
